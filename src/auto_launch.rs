@@ -1,7 +1,7 @@
 use auto_launch::AutoLaunchBuilder;
 use std::env;
 
-use crate::config::APP_NAME;
+use crate::config::{APP_NAME, AUTOSTART_ARG};
 
 /// Get the auto launcher builder.
 fn get_auto_launch() -> Result<auto_launch::AutoLaunch, String> {
@@ -15,7 +15,7 @@ fn get_auto_launch() -> Result<auto_launch::AutoLaunch, String> {
     AutoLaunchBuilder::new()
         .set_app_name(APP_NAME)
         .set_app_path(exe_str)
-        .set_args(&["--autostart"])
+        .set_args(&[AUTOSTART_ARG])
         .build()
         .map_err(|e| format!("Failed to build auto-launch helper: {e}"))
 }
@@ -41,14 +41,13 @@ pub fn set_startup(enable: bool) -> Result<(), String> {
     }
 }
 
-/// Call on app startup. If the registry key exists but the path is wrong
-/// it removes the key out of the registry.
-pub fn handle_startup_registry() {
-    if let Ok(auto) = get_auto_launch() {
-        // if disabled or the path is invalid
-        if !auto.is_enabled().unwrap_or(false) {
-            // this will deletes it from the registry
-            let _ = auto.disable();
-        }
+/// keeps an enabled entry pointing at this executable, in case it moved.
+/// Skipped in debug builds
+pub fn refresh_startup_entry() {
+    if !cfg!(debug_assertions)
+        && is_startup_enabled()
+        && let Err(error) = set_startup(true)
+    {
+        tracing::warn!("{error}");
     }
 }

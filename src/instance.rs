@@ -1,66 +1,59 @@
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     thread,
+    time::{Duration, Instant},
 };
 
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
-use thiserror::Error;
+use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, Stream, prelude::*};
 
-const SOCKET_NAME: &str = "orion-rpc-v1";
+use crate::config::APP_ID;
 
-#[derive(Debug, Error)]
-pub enum InstanceError {
-    #[error("failed to bind ipc socket: {0}")]
-    Bind(std::io::Error),
+const SHOW_MESSAGE: &[u8; 4] = b"show";
+/// How long an updated app waits for the previous one to exit.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(10);
 
-    #[error("failed to connect to running instance: {0}")]
-    Connect(std::io::Error),
+/// Returns `true` if this is the only instance, which then calls `on_show` on each request.
+/// Otherwise, asks the running one for its window if `show_running` is set.
+pub fn acquire(
+    show_running: bool,
+    is_restart: bool,
+    on_show: impl Fn() + Send + 'static,
+) -> io::Result<bool> {
+    let deadline = Instant::now() + RESTART_TIMEOUT;
+    let listener = loop {
+        match ListenerOptions::new().name(socket_name()?).create_sync() {
+            Ok(listener) => break listener,
+            Err(_) if is_restart && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(bind_error) => {
+                let mut stream = Stream::connect(socket_name()?).map_err(|_| bind_error)?;
+                if show_running {
+                    stream.write_all(SHOW_MESSAGE)?;
+                }
+                return Ok(false);
+            }
+        }
+    };
 
-    #[error("failed to signal running instance: {0}")]
-    Signal(std::io::Error),
+    thread::Builder::new()
+        .name("instance-listener".into())
+        .spawn(move || {
+            for mut connection in listener.incoming().flatten() {
+                let mut message = [0; SHOW_MESSAGE.len()];
+                if connection.read_exact(&mut message).is_ok() && &message == SHOW_MESSAGE {
+                    on_show();
+                }
+            }
+        })?;
+
+    Ok(true)
 }
 
-pub enum Role {
-    /// We are the first instance.
-    Primary,
-    /// Another instance is already running.
-    Secondary,
-}
-
-/// Checks for a running instance.
-///
-/// - If another instance is already running, we send it a `show` signal.
-/// - If no instances was running, we listen for a future `show` signal.
-pub fn init_instance<F: Fn() + Send + 'static>(on_show: F) -> Result<Role, InstanceError> {
-    let name = SOCKET_NAME
-        .to_ns_name::<GenericNamespaced>()
-        .expect("invalid socket name");
-
-    match ListenerOptions::new().name(name.clone()).create_sync() {
-        // No instance running
-        Ok(listener) => {
-            thread::Builder::new()
-                .name("ipc-listener".into())
-                .spawn(move || {
-                    for conn in listener.incoming() {
-                        let Ok(mut conn) = conn else { continue };
-                        let mut buf = [0u8; 4];
-                        if conn.read_exact(&mut buf).is_ok() && &buf == b"show" {
-                            on_show();
-                        }
-                    }
-                })
-                .expect("failed to spawn ipc-listener thread");
-
-            Ok(Role::Primary)
-        }
-        // Another instance is running
-        Err(_) => {
-            let mut stream = LocalSocketStream::connect(name).map_err(InstanceError::Connect)?;
-
-            stream.write_all(b"show").map_err(InstanceError::Signal)?;
-
-            Ok(Role::Secondary)
-        }
-    }
+/// One per user (there can be multiple sessions on the same computer).
+fn socket_name() -> io::Result<Name<'static>> {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".into());
+    format!("{APP_ID}-{user}").to_ns_name::<GenericNamespaced>()
 }

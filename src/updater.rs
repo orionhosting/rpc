@@ -1,17 +1,20 @@
 use std::env;
-use std::process::Command;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use semver::Version;
 use tracing::{info, warn};
 
-use crate::AppCommand;
-use crate::config::{CURRENT_APP_VERSION, REPO_NAME, REPO_OWNER};
+use crate::commands::AppCommand;
+use crate::config::{APP_ID, CURRENT_APP_VERSION, REPO_NAME, REPO_OWNER};
 use crate::ui::UiCommand;
+
+/// The executable to start once the app has quit and released its instance lock.
+pub static RESTART: OnceLock<PathBuf> = OnceLock::new();
 
 /// Spawns a background thread that checks for updates every `interval`.
 /// The thread is killed when an update is found.
@@ -77,6 +80,7 @@ pub fn run_update_install(is_updating: Arc<AtomicBool>, tx: Sender<AppCommand>) 
         let current_exe = match env::current_exe() {
             Ok(path) => path,
             Err(e) => {
+                warn!("failed to install the update: {e}");
                 let _ = tx.send(AppCommand::UiCommand(UiCommand::UpdateFailed {
                     reason: e.to_string(),
                 }));
@@ -85,15 +89,13 @@ pub fn run_update_install(is_updating: Arc<AtomicBool>, tx: Sender<AppCommand>) 
             }
         };
 
-        let bin_name = current_exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("orion-rpc.exe");
-
         let status = self_update::backends::github::Update::configure()
             .repo_owner(REPO_OWNER)
             .repo_name(REPO_NAME)
-            .bin_name(bin_name)
+            // The name inside the release archive, whatever the local file is called
+            .bin_name(APP_ID)
+            .no_confirm(true)
+            .show_output(false)
             .show_download_progress(false)
             .current_version(CURRENT_APP_VERSION)
             .build()
@@ -101,8 +103,7 @@ pub fn run_update_install(is_updating: Arc<AtomicBool>, tx: Sender<AppCommand>) 
 
         match status {
             Ok(s) if s.updated() => {
-                // Spawn the new executable
-                let _ = Command::new(current_exe).spawn();
+                let _ = RESTART.set(current_exe);
 
                 // Success, quit the app
                 let _ = tx.send(AppCommand::Quit);
@@ -114,6 +115,7 @@ pub fn run_update_install(is_updating: Arc<AtomicBool>, tx: Sender<AppCommand>) 
                 is_updating.store(false, Ordering::SeqCst);
             }
             Err(e) => {
+                warn!("failed to install the update: {e}");
                 let _ = tx.send(AppCommand::UiCommand(UiCommand::UpdateFailed {
                     reason: e.to_string(),
                 }));

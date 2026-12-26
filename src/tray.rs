@@ -1,45 +1,106 @@
-use std::sync::mpsc;
-use tao::{
-    event::Event,
-    event_loop::{ControlFlow, EventLoop},
-};
+use std::sync::mpsc::Sender;
+
 use thiserror::Error;
-use tracing::info;
 use tray_icon::{
-    Icon, TrayIconBuilder,
+    Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuItem},
 };
 
-use crate::{
-    AppCommand,
-    config::APP_NAME,
-    rpc::{RpcCommand, RpcState},
-    ui::UiCommand,
-};
+use crate::{commands::AppCommand, config::APP_NAME};
 
 #[derive(Debug, Error)]
 pub enum TrayError {
     #[error("failed to create tray icon: {0}")]
     Icon(#[from] tray_icon::Error),
-
     #[error("failed to append menu item")]
     MenuAppend,
-
     #[error("icon decode failed")]
     IconDecode,
+    #[cfg(target_os = "linux")]
+    #[error("failed to start gtk")]
+    Gtk,
+    #[cfg(target_os = "linux")]
+    #[error("libayatana-appindicator3 (or libappindicator3) is not installed")]
+    AppIndicatorMissing,
 }
 
-/// Runs the tray event loop.
-///
-/// The event loop must run on the main thread.
-pub fn run_tray(
-    tx: mpsc::Sender<AppCommand>,
-    rpc_rx: mpsc::Receiver<RpcState>,
-) -> Result<(), TrayError> {
-    let event_loop = EventLoop::new();
+struct Tray {
+    status: MenuItem,
+    _icon: TrayIcon,
+}
 
+/// A tray living on the UI thread.
+#[cfg(not(target_os = "linux"))]
+pub struct TrayHandle(Tray);
+
+#[cfg(not(target_os = "linux"))]
+impl TrayHandle {
+    pub fn set_status(&self, text: &str) {
+        self.0.status.set_text(text);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_tray(tx: Sender<AppCommand>) -> Result<TrayHandle, TrayError> {
+    create_tray(tx).map(TrayHandle)
+}
+
+/// On Linux the tray needs a GTK main loop, which gpui does not run
+#[cfg(target_os = "linux")]
+pub struct TrayHandle(Sender<String>);
+
+#[cfg(target_os = "linux")]
+impl TrayHandle {
+    pub fn set_status(&self, text: &str) {
+        let _ = self.0.send(text.to_owned());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_tray(tx: Sender<AppCommand>) -> Result<TrayHandle, TrayError> {
+    use gtk::glib;
+    use std::{sync::mpsc, time::Duration};
+
+    // The bindings panic without the library
+    let installed = ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
+        .iter()
+        // SAFETY: loading a system library, as the bindings do right after
+        .any(|name| unsafe { libloading::Library::new(name) }.is_ok());
+    if !installed {
+        return Err(TrayError::AppIndicatorMissing);
+    }
+
+    let (status_tx, status_rx) = mpsc::channel::<String>();
+    let (ready_tx, ready_rx) = mpsc::channel();
+
+    std::thread::spawn(move || {
+        if gtk::init().is_err() {
+            let _ = ready_tx.send(Err(TrayError::Gtk));
+            return;
+        }
+        let tray = match create_tray(tx) {
+            Ok(tray) => tray,
+            Err(error) => {
+                let _ = ready_tx.send(Err(error));
+                return;
+            }
+        };
+        let _ = ready_tx.send(Ok(()));
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            while let Ok(text) = status_rx.try_recv() {
+                tray.status.set_text(&text);
+            }
+            glib::ControlFlow::Continue
+        });
+        gtk::main();
+    });
+
+    ready_rx.recv().map_err(|_| TrayError::Gtk)??;
+    Ok(TrayHandle(status_tx))
+}
+
+fn create_tray(tx: Sender<AppCommand>) -> Result<Tray, TrayError> {
     let menu = Menu::new();
-
     let state = MenuItem::new(APP_NAME, false, None);
     let show = MenuItem::new("Show Window", true, None);
     let start = MenuItem::new("Restart RPC", true, None);
@@ -52,55 +113,43 @@ pub fn run_tray(
     menu.append(&stop).map_err(|_| TrayError::MenuAppend)?;
     menu.append(&quit).map_err(|_| TrayError::MenuAppend)?;
 
-    let icon = create_icon()?;
+    let show_id = show.id().clone();
+    let start_id = start.id().clone();
+    let stop_id = stop.id().clone();
+    let quit_id = quit.id().clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let command = if event.id == show_id {
+            Some(AppCommand::UiCommand(crate::ui::UiCommand::ShowWindow))
+        } else if event.id == start_id {
+            Some(AppCommand::RpcCommand(crate::rpc::RpcCommand::Restart))
+        } else if event.id == stop_id {
+            Some(AppCommand::RpcCommand(crate::rpc::RpcCommand::Stop))
+        } else if event.id == quit_id {
+            Some(AppCommand::Quit)
+        } else {
+            None
+        };
 
-    let _tray = TrayIconBuilder::new()
+        if let Some(command) = command {
+            let _ = tx.send(command);
+        }
+    }));
+
+    let icon = TrayIconBuilder::new()
         .with_tooltip(APP_NAME)
-        .with_icon(icon)
+        .with_icon(create_icon()?)
         .with_menu(Box::new(menu))
         .build()?;
 
-    let menu_rx = MenuEvent::receiver();
-
-    info!("starting the tray event loop");
-
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
-        match event {
-            Event::MainEventsCleared => {
-                while let Ok(rpc_state) = rpc_rx.try_recv() {
-                    match rpc_state {
-                        RpcState::Connected => state.set_text("RPC: Connected"),
-                        RpcState::Disconnected => state.set_text("RPC: Disconnected"),
-                    }
-                }
-
-                while let Ok(menu_event) = menu_rx.try_recv() {
-                    if menu_event.id == start.id() {
-                        let _ = tx.send(AppCommand::RpcCommand(RpcCommand::Restart));
-                    } else if menu_event.id == stop.id() {
-                        let _ = tx.send(AppCommand::RpcCommand(RpcCommand::Stop));
-                    } else if menu_event.id == quit.id() {
-                        let _ = tx.send(AppCommand::Quit);
-                        *control_flow = ControlFlow::Exit;
-                    } else if menu_event.id == show.id() {
-                        let _ = tx.send(AppCommand::UiCommand(UiCommand::ShowWindow));
-                    }
-                }
-            }
-            _ => {}
-        }
-    });
+    Ok(Tray {
+        status: state,
+        _icon: icon,
+    })
 }
 
-/// Creates the tray icon.
-/// It loads it from `icon.bin` which is generated by `build.rs`.
 fn create_icon() -> Result<Icon, TrayError> {
     let data = include_bytes!("../icon.bin");
-
-    let w = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    let h = u32::from_le_bytes(data[4..8].try_into().unwrap());
-
-    Icon::from_rgba(data[8..].to_vec(), w, h).map_err(|_| TrayError::IconDecode)
+    let width = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    Icon::from_rgba(data[8..].to_vec(), width, height).map_err(|_| TrayError::IconDecode)
 }

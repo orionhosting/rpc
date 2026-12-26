@@ -1,6 +1,13 @@
 use std::time::Duration;
 
 pub const APP_NAME: &str = "Orion RPC";
+/// Technical name (for the binary, socket and window).
+pub const APP_ID: &str = env!("CARGO_PKG_NAME");
+
+/// Passed by the autostart entry to start hidden.
+pub const AUTOSTART_ARG: &str = "--autostart";
+/// Passed by the updater to the new executable to wait for the old one to exit.
+pub const RESTARTED_ARG: &str = "--restarted";
 
 pub const REPO_URL: &str = "https://github.com/orionhosting/rpc";
 pub const REPO_OWNER: &str = "orionhosting";
@@ -17,8 +24,10 @@ pub struct AppConfig {
     pub rpc_state: &'static str,
     pub rpc_asset_large_text: &'static str,
     pub rpc_url: &'static str,
-    pub connect_retries: u32,
-    pub connect_delay: Duration,
+    /// How often to look for Discord while it is closed.
+    pub retry_delay: Duration,
+    /// How often to publish the activity again.
+    pub refresh_delay: Duration,
 }
 
 impl Default for AppConfig {
@@ -30,8 +39,8 @@ impl Default for AppConfig {
             rpc_state: "orionhost.xyz",
             rpc_asset_large_text: "Join Orion!",
             rpc_url: "https://orionhost.xyz",
-            connect_retries: 5,
-            connect_delay: Duration::from_secs(3),
+            retry_delay: Duration::from_secs(5),
+            refresh_delay: Duration::from_secs(15),
         }
     }
 }

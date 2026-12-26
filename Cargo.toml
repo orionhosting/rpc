@@ -4,21 +4,41 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-auto-launch = "0.5"
+auto-launch = "0.6.1"
 discord-rich-presence = "1.1.0"
-gpui = "0.2.2"
-gpui-component = "0.5.1"
-gpui-component-assets = "0.5.1"
 interprocess = "2"
-self_update = "0.44.0"
+gpui = "0.3.0"
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
+gpui_platform = "0.3.0"
+self_update = { version = "0.44.0", features = [
+    "archive-tar",
+    "archive-zip",
+    "compression-flate2",
+    "compression-zip-deflate",
+] }
 semver = "1.0.28"
-serde = "1.0.228"
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-tao = "0.35.3"
 thiserror = "2.0.18"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tray-icon = "0.24.0"
+tracing-appender = "0.2"
+dirs = "7.0.0"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+libloading = "0.8"
 
 [build-dependencies]
 image = "0.25.10"
@@ -27,7 +47,7 @@ winresource = "0.1.31"
 [profile.release]
 opt-level = "z"
 panic = "abort"
-codegen-units = 1
+codegen-units = 16
 lto = true
 strip = true
 debug = false
